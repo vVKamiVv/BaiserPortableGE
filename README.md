@@ -1,15 +1,15 @@
 # BaiserPortableGE
 
 The PSP's graphics chip (the GE) and display as a small C library, for any PSP static
-recompilation's runtime. It runs the game's display lists, draws them with a software rasterizer
-into the runtime's own VRAM, and hands the same primitives to a GPU renderer such as
-[BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer) when one is plugged
-in.
+recompilation's runtime. It runs the game's display lists and draws what they contain. Without a
+GPU renderer, its software rasterizer draws into the runtime's own VRAM. With one plugged in,
+such as [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer), the library
+passes it each primitive instead.
 
 The code is [psprecomp](https://github.com/sp00nznet/psprecomp)'s GE interpreter, display and
 software rasterizer (from the `persona` branch of [a fork](https://github.com/vVKamiVv/psprecomp),
-at 2d64ac5), lifted out of psprecomp's CPU, threads and NID table so a runtime that has its own
-can use it.
+at 2d64ac5), lifted out of psprecomp's CPU, threads and NID table. A runtime that has its own
+CPU, threads and NID table can use it.
 
 **No game data is in this repository.** The tests draw hand-built display lists.
 
@@ -23,8 +23,9 @@ can use it.
 | Display | `sceDisplaySetFrameBuf`, vblank waits, reading the front buffer |
 | Render backends | The interface BaiserPortableRenderer plugs into (`psprecomp/render.h`); without one, the software rasterizer draws |
 
-Lists run to completion when they are enqueued, so `sceGeBreak`, `sceGeContinue` and the syncs
-succeed at once.
+A list runs inside the call that enqueues it, until it reaches END, FINISH or its stall address.
+`sceGeListUpdateStallAddr` runs it on to the new stall address. So `sceGeListSync` and
+`sceGeDrawSync` return 0 at once, and `sceGeBreak` and `sceGeContinue` return 0 and do nothing.
 
 ## Using it
 
@@ -32,22 +33,31 @@ A runtime does three things (full detail in [include/psprecomp/ge.h](include/psp
 
 1. **Memory.** Point `psp_mem.ram`, `psp_mem.vram` and `psp_mem.scratch` at the runtime's own 32
    MB of RAM, 2 MB of VRAM and 16 KB of scratchpad, or call `psp_mem_init()` to have the library
-   allocate them.
-2. **The host.** Fill a `psp_gfx_host` with three functions only the runtime can provide: run a
-   game function at an address (for the GE's callbacks), wait for a vblank, and take input from
-   a window. Pass it to `psp_gfx_init()`.
+   allocate them. `psp_mem_free()` frees only what `psp_mem_init()` allocated.
+2. **The host.** Fill a `psp_gfx_host` with up to three functions: `call` runs a game function at
+   an address (for the GE's signal and finish callbacks), `wait_vblank` waits for a vblank, and
+   `ctrl` receives input from a window. Any of them may be NULL. Pass the struct to
+   `psp_gfx_init()` after step 1 and before the game's first `sceGe*` call.
 3. **The calls.** Forward each `sceGe*` and `sceDisplay*` import to the function of the same name
    (`sceGeListEnQueue` to `psp_ge_list_enqueue`, and so on), with the call's `$a0`-`$a3`, and put
    the result in `$v0`. Call `psp_ge_callbacks()` where the runtime delivers interrupts, or after
-   each `sceGe*` call if it has none.
+   each `sceGe*` call if it has none. Each callback runs once. A `psp_ge_callbacks()` call made
+   from inside a callback returns at once.
+
+The headers declare their functions inside `extern "C"`, so C++ code includes them directly.
+`psprecomp/hle.h` only includes `ge.h`; it keeps psprecomp's header name for code written against
+psprecomp.
 
 To draw on the GPU, build BaiserPortableRenderer with `BPR_PSPRECOMP_DIR` set to this folder and
 call `psp_render_use(&bpr_backend)` after `bpr_backend.init`. BaiserPortableRenderer builds against
-this library unchanged.
+this library unchanged. A GPU backend must hear about every CPU access to VRAM before it happens:
+`psp_read*` and `psp_write*` report it, and host code that touches VRAM through its own pointer
+calls `psp_render_vram_access()` first.
 
 [docs/psrecomp-autotoolkits.md](docs/psrecomp-autotoolkits.md) walks through all of it for
-[PSRecomp-AutoToolkits](https://github.com/Vorlain/PSRecomp-AutoToolkits)' PSP runtime, including
-replacing its GDI window with BaiserPortableRenderer's.
+[PSRecomp-AutoToolkits](https://github.com/Vorlain/PSRecomp-AutoToolkits)' PSP runtime. It covers
+replacing the runtime's own GE (`PspGeGpu`) with this library and its GDI window with
+BaiserPortableRenderer's.
 
 ## Building
 
@@ -60,21 +70,27 @@ ctest --test-dir build -C Release
 ```
 
 A host adds the folder with `add_subdirectory` and links the `psprecomp` target (the library file
-is `baiser_ge`). The target keeps psprecomp's name so that BaiserPortableRenderer finds it.
+is `baiser_ge`). The target keeps psprecomp's name so that BaiserPortableRenderer finds it. The
+tests are built only when this folder is the top-level project.
 
-On GCC and Clang, build with `-ffp-contract=off`: fused multiply-adds change the software
-rasterizer's results, and BaiserPortableRenderer checks the GPU against them bit for bit. Its own
-CMake adds the flag to this target.
+The CMake file sets the compiler flags the library needs on its target: `/utf-8` on MSVC, and
+`-ffp-contract=off` on GCC and Clang. That flag stops the compiler from fusing a multiply and an
+add, which would change the software rasterizer's results; BaiserPortableRenderer checks the GPU
+against those results bit for bit. CMake treats clang-cl as MSVC, so this file does not add the
+flag there; BaiserPortableRenderer's CMake adds it (as `/clang:-ffp-contract=off`) when it builds
+with the library. A host that compiles the sources without this CMake file adds the flags itself.
 
 ## Tests
 
 - `test_raster`: psprecomp's rasterizer tests, ported: 36 tests of display lists checked pixel by
   pixel.
-- `test_host`: a fake runtime with its own memory, driving a list through the plain entry points:
-  stall addresses, the finish callback through the host, the display, vblanks, input.
+- `test_host`: a fake runtime with its own memory, driving lists through the plain entry points:
+  stall addresses, the finish and signal callbacks through the host (once each, and from inside a
+  callback), the display, vblanks, input.
 
-Both pass with MSVC and MinGW GCC. BaiserPortableRenderer's tests pass against this library, and
-its demo under `BPR_CHECK=1` matches the software rasterizer exactly on every frame.
+Both pass with MSVC and with MinGW GCC on Windows. No Linux or macOS build has been tested.
+BaiserPortableRenderer's tests pass against this library, and its demo under `BPR_CHECK=1` on
+Direct3D 12 matches the software rasterizer exactly on every frame.
 
 ## Credits
 
