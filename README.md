@@ -100,4 +100,7 @@ Direct3D 12 matches the software rasterizer exactly on every frame.
 
 ## Licence
 
-MIT, keeping psprecomp's copyright notice. See [LICENSE](LICENSE).
+MPL-2.0 ([LICENSE](LICENSE)), like BaiserPortableRenderer. The files derived from psprecomp keep
+its MIT licence and copyright notice as well ([LICENSE-psprecomp](LICENSE-psprecomp)); each
+source file says which applies. A runtime that only links the library keeps its own licence;
+changes to the library's own files are shared under MPL-2.0.

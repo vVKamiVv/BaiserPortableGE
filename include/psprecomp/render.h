@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MPL-2.0 AND MIT */
+/* Derived from psprecomp, Copyright (c) 2026 sp00nznet, under the MIT licence in
+ * LICENSE-psprecomp. */
 /* psprecomp -- render backend interface. See psprecomp's docs/RENDERER.md.
  *
  * Display-list *interpretation* has one implementation (src/ge.c);

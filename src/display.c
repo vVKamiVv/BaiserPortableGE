@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MPL-2.0 AND MIT */
+/* Derived from psprecomp, Copyright (c) 2026 sp00nznet, under the MIT licence in
+ * LICENSE-psprecomp. */
 /* psprecomp — sceDisplay.
  *
  * The PSP's display is a framebuffer address plus a pixel format, scanned out

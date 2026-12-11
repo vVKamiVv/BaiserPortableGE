@@ -425,5 +425,6 @@ has been tested.
 
 ## Licences
 
-This library is MIT, like the toolkit. BPR is MPL-2.0: BPR's own files stay under that licence,
-and code that only links BPR can keep its own licence.
+This library and BPR are MPL-2.0; the library's files derived from psprecomp also carry
+psprecomp's MIT notice. MPL-2.0 covers each library's own files: the toolkit links them and
+keeps its MIT licence, and changes made to the libraries' files are shared under MPL-2.0.
