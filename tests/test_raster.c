@@ -10,11 +10,9 @@
  * nonzero pixel count, and only one of them is correct.
  */
 
-#include "psprecomp/hle.h"
+#include "psprecomp/ge.h"
 #include "psprecomp/render.h"
 #include "psprecomp/mem.h"
-#include "psprecomp/cpu.h"
-#include "psprecomp/dispatch.h"
 
 #include <stdio.h>
 #include <math.h>
@@ -42,16 +40,6 @@ static int failures;
 /* VTYPE: 8888 colour, 16-bit position, through mode. */
 #define VTYPE_2D  ((7u << 2) | (2u << 7) | (1u << 23))
 
-static uint32_t call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2,
-                     uint32_t a3) {
-    psp_cpu.r[PSP_REG_A0] = a0;
-    psp_cpu.r[PSP_REG_A1] = a1;
-    psp_cpu.r[PSP_REG_A2] = a2;
-    psp_cpu.r[PSP_REG_A3] = a3;
-    psp_hle_call(nid);
-    return psp_cpu.r[PSP_REG_V0];
-}
-
 static uint32_t *g_list;
 static uint32_t g_pc;
 
@@ -77,7 +65,7 @@ static void begin_list(void) {
 static void end_list(void) {
     cmd(0x0F, 0);                    /* FINISH */
     cmd(0x0C, 0);                    /* END */
-    call(0xAB49E76A, LIST, 0, 0, 0); /* sceGeListEnQueue */
+    psp_ge_list_enqueue(LIST, 0, 0, 0);
 }
 
 /* One 16-bit-position, 8888-colour vertex. Colour precedes position. */
@@ -311,13 +299,14 @@ static void test_fog_inf(void) {
     }
 }
 
-/* GE callbacks: a host function standing in for the game's, recording what
- * each call was given. */
-static uint32_t g_cb_a[4][3];
+/* GE callbacks: the host's call (psp_gfx_host), standing in for running the
+ * game's function, recording what each call was given. */
+static uint32_t g_cb_a[4][3], g_cb_func;
 static int g_cb_n;
-static void ge_cb(void) {
-    if (g_cb_n < 4)
-        for (int k = 0; k < 3; k++) g_cb_a[g_cb_n][k] = psp_cpu.r[PSP_REG_A0 + k];
+static void ge_cb(void *user, uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2) {
+    (void)user;
+    g_cb_func = func;
+    if (g_cb_n < 4) { g_cb_a[g_cb_n][0] = a0; g_cb_a[g_cb_n][1] = a1; g_cb_a[g_cb_n][2] = a2; }
     g_cb_n++;
 }
 
@@ -330,10 +319,9 @@ static void test_ge_signal(void) {
     clear_fb();
     g_cb_n = 0;
     const uint32_t CB = 0x08803000u, DATA = VERTS + 0x800, SUB = LIST + 0x400;
-    psp_register(CB, ge_cb);
     psp_write32(DATA, CB);       psp_write32(DATA + 4, 0x1111);
     psp_write32(DATA + 8, CB);   psp_write32(DATA + 12, 0x2222);
-    const uint32_t id = call(0xA4FC06A4, DATA, 0, 0, 0);            /* sceGeSetCallback */
+    const uint32_t id = psp_ge_set_callback(DATA);
     CHECK(id == 0, "the first callback id is 0: 0x%08X", id);
 
     vertex(0, 100, 100, 0xFFFFFFFFu);
@@ -354,13 +342,13 @@ static void test_ge_signal(void) {
     cmd(0x0F, 7);                                                   /* FINISH, token 7 */
     cmd(0x0C, 0);
     const uint32_t end = LIST + g_pc;
-    call(0xAB49E76A, LIST, 0, id, 0);                               /* sceGeListEnQueue */
+    psp_ge_list_enqueue(LIST, 0, (int32_t)id, 0);
 
     CHECK(pixel(110, 110) == 0xFFFFFFFFu, "the list goes on after SIGNAL CONTINUE: 0x%08X", pixel(110, 110));
     CHECK(pixel(210, 110) == 0xFF00FF00u, "and SIGNAL CALL ran the sub-list: 0x%08X", pixel(210, 110));
-    CHECK(g_cb_n == 0, "callbacks wait for an interrupt delivery: %d", g_cb_n);
-    psp_intr_tick();
-    CHECK(g_cb_n == 2, "two callbacks: %d", g_cb_n);
+    CHECK(g_cb_n == 0, "callbacks wait for the host to deliver them: %d", g_cb_n);
+    psp_ge_callbacks();
+    CHECK(g_cb_n == 2 && g_cb_func == CB, "two callbacks, to the game's function: %d, %08X", g_cb_n, g_cb_func);
     CHECK(g_cb_a[0][0] == 0x42 && g_cb_a[0][1] == 0x1111 && g_cb_a[0][2] == sig_next,
           "signal(0x42, 0x1111, after its END): %X %X %08X", g_cb_a[0][0], g_cb_a[0][1], g_cb_a[0][2]);
     CHECK(g_cb_a[1][0] == 7 && g_cb_a[1][1] == 0x2222 && g_cb_a[1][2] == end,
@@ -369,9 +357,9 @@ static void test_ge_signal(void) {
     g_pc = 0;
     cmd(0x0F, 8);
     cmd(0x0C, 0);
-    call(0xAB49E76A, LIST, 0, id, 0);
-    call(0x05DB22CE, id, 0, 0, 0);                                  /* sceGeUnsetCallback */
-    psp_intr_tick();
+    psp_ge_list_enqueue(LIST, 0, (int32_t)id, 0);
+    psp_ge_unset_callback(id);
+    psp_ge_callbacks();
     CHECK(g_cb_n == 2, "an unset slot's queued callback is dropped: %d", g_cb_n);
 }
 
@@ -382,10 +370,9 @@ static void test_ge_sync(void) {
     clear_fb();
     g_cb_n = 0;
     const uint32_t CB = 0x08803000u, DATA = VERTS + 0x800;
-    psp_register(CB, ge_cb);
     psp_write32(DATA, CB);       psp_write32(DATA + 4, 0x1111);
     psp_write32(DATA + 8, CB);   psp_write32(DATA + 12, 0x2222);
-    const uint32_t id = call(0xA4FC06A4, DATA, 0, 0, 0);            /* sceGeSetCallback */
+    const uint32_t id = psp_ge_set_callback(DATA);
     vertex(0, 100, 100, 0xFFFFFFFFu);
     vertex(1, 120, 120, 0xFFFFFFFFu);
     begin_list();
@@ -396,11 +383,11 @@ static void test_ge_sync(void) {
     cmd(0x04, (6u << 16) | 2);
     cmd(0x0F, 6);                                                   /* FINISH */
     cmd(0x0C, 0);
-    call(0xAB49E76A, LIST, 0, id, 0);
-    psp_intr_tick();
+    psp_ge_list_enqueue(LIST, 0, (int32_t)id, 0);
+    psp_ge_callbacks();
     CHECK(pixel(110, 110) == 0xFFFFFFFFu, "the list goes on after SYNC's FINISH: 0x%08X", pixel(110, 110));
     CHECK(g_cb_n == 1 && g_cb_a[0][0] == 6, "one finish callback, the second: %d, token %X", g_cb_n, g_cb_a[0][0]);
-    call(0x05DB22CE, id, 0, 0, 0);                                  /* sceGeUnsetCallback */
+    psp_ge_unset_callback(id);
 }
 
 /* CALL nests 32 deep, as PPSSPP's per-list stack: lists 1..33 each call the
@@ -1714,7 +1701,7 @@ static void test_backend_hooks(void) {
 
     /* sceDisplaySetFrameBuf presents; the CPU reading and writing VRAM is
      * reported, the GE's own drawing is not. */
-    call(0x289D82FE, 0x04088000u, 512, 3, 1);
+    psp_display_set_frame_buf(0x04088000u, 512, 3, 1);
     CHECK(g_rec.presents == 1 && g_rec.present_addr == 0x04088000u, "present: %d at %08X",
           g_rec.presents, g_rec.present_addr);
     (void)psp_read32(FB + 64);
@@ -1812,9 +1799,8 @@ static void test_lighting(void) {
 
 int main(void) {
     if (psp_mem_init() != 0) { printf("memory init failed\n"); return 1; }
-    psp_cpu_reset();
-    psp_hle_init();
-    psp_cpu.r[PSP_REG_SP] = 0x08F00000u;
+    const psp_gfx_host host = { .call = ge_cb };
+    psp_gfx_init(&host);
 
     test_sprite();
     test_triangle();
