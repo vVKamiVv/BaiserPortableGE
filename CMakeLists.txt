@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 # BaiserPortableGE: the PSP's GE and display, for any PSP recomp runtime.
 #
 # The library target is named `psprecomp` (its file is baiser_ge), so that

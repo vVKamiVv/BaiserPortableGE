@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MPL-2.0 AND MIT */
+/* Derived from psprecomp, Copyright (c) 2026 sp00nznet, under the MIT licence in
+ * LICENSE-psprecomp. */
 /* psprecomp — sceGe_user.
  *
  * The GE is the PSP's GPU. It is not driven by function calls: user code builds

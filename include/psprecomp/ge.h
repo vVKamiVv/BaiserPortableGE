@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* BaiserPortableGE -- the PSP's graphics calls, for any recomp runtime.
  *
  * The GE (display lists, state, vertices, the software rasterizer behind

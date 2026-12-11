@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: MPL-2.0 AND MIT */
+/* Derived from psprecomp, Copyright (c) 2026 sp00nznet, under the MIT licence in
+ * LICENSE-psprecomp. */
 /* Rasterizer tests — display list in, pixels out.
  *
  * These use hand-built display lists rather than game data, which is the point:

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /* The host interface: a fake runtime that keeps its own memory, as a recomp
  * runtime does (a std::vector each, say), hands it to the library, and drives
  * a display list through the plain sceGe and sceDisplay entry points.
