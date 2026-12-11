@@ -2,6 +2,13 @@
 
 What each version of BaiserPortableGE changes for a runtime that uses it, newest first.
 
+## v0.1.1 — 2026-12-11
+
+- **Window thread:** the front buffer's address, stride and format are kept as one value, read and
+  written atomically, so a window's thread reading the display (`psp_display_read`) never pairs one
+  `sceDisplaySetFrameBuf` call's address with another's format. The vblank count and
+  `psp_mem_bad_access` are updated atomically too.
+
 ## v0.1.0 — 2026-12-11
 
 The first version: psprecomp's GE, display and software rasterizer as a library of their own.
