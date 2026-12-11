@@ -15,7 +15,8 @@ Four changes, each below:
 1. [Build the library with the runtime.](#1-build)
 2. [Give it the runtime's memory and a host.](#2-memory-and-the-host)
 3. [Forward the sceGe and sceDisplay calls.](#3-forward-the-calls)
-4. [Optionally, replace `psp_window.cpp` with BPR's window.](#4-bprs-window-in-place-of-psp_windowcpp)
+4. [Replace `psp_window.cpp` with BPR's window](#4-bprs-window-in-place-of-psp_windowcpp), or keep
+   it as [step 3 describes](#without-bprs-window).
 
 ## 1. Build
 
@@ -63,6 +64,7 @@ The host part is three functions in a `psp_gfx_host`. Each may be left NULL.
 | `ctrl(user, buttons, ax, ay)` | input from BPR's window | keep it for `sceCtrlReadBufferPositive` |
 
 ```cpp
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -72,10 +74,12 @@ static std::atomic<uint32_t> g_buttons{0};
 static std::atomic<uint16_t> g_stick{0x8080};   // ax | ay << 8, 128 centred
 
 static void gfx_call(void*, uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2) {
-    PspCpu c = *g_gfx_cpu;                      // the caller's registers stay as they were
+    PspCpu* caller = g_gfx_cpu;
+    PspCpu c = *caller;                         // the caller's registers stay as they were
     c.r[4] = a0; c.r[5] = a1; c.r[6] = a2; c.r[31] = 0;
-    c.call(func);
-    if (!c.running) { g_gfx_cpu->running = false; g_gfx_cpu->exit_code = c.exit_code; }
+    c.call(func);                               // its own graphics calls point g_gfx_cpu at c
+    g_gfx_cpu = caller;                         // so point it back before c goes away
+    if (!c.running) { caller->running = false; caller->exit_code = c.exit_code; }
 }
 
 static unsigned gfx_wait_vblank(void* user) {
@@ -153,11 +157,25 @@ static bool dispatch_gfx(const std::string& fn, PspCpu& cpu) {
 ```
 
 On the PSP the GE's callbacks are interrupts that arrive soon after the list ends. This runtime
-has no interrupt model, so running them right after each call is the nearest equivalent. A runtime
-that later delivers interrupts calls `psp_ge_callbacks()` there instead.
+has no interrupt model, so running them right after each call is the nearest equivalent. A
+callback's own graphics calls come back through `dispatch_gfx`; `psp_ge_callbacks()` then returns
+at once, and anything those calls raised runs when the callback has returned. A runtime that
+later delivers interrupts calls `psp_ge_callbacks()` there instead.
 
-Input then comes from `g_buttons` and `g_stick` in `sceCtrlReadBufferPositive` and
-`sceCtrlPeekBufferPositive`, in place of `host.poll_controller()`.
+### Without BPR's window
+
+The branches this replaces were also the only callers of `psp_window.cpp`: `present_vram` showed
+the picture, `pump_messages` kept the window responding and noticed it closing, and the ctrl
+calls read `host.poll_controller()`. Until step 4 replaces that window, keep them working:
+
+- in `dispatch_gfx`, before forwarding `sceDisplaySetFrameBuf`, keep its old lines that set
+  `host.fb_addr`, `host.fb_stride` and `host.fb_pixel_format`;
+- in `gfx_wait_vblank`, call `rt->host.present_vram(rt->vram.data(), PspRuntime::VRAM_SIZE)` and,
+  when `rt->host.pump_messages()` returns false, set `g_gfx_cpu->running = false`;
+- leave the ctrl calls on `host.poll_controller()`; `gfx_ctrl` is only for BPR's window.
+
+With BPR's window (step 4), input comes from `g_buttons` and `g_stick` in
+`sceCtrlReadBufferPositive` and `sceCtrlPeekBufferPositive`, in place of `host.poll_controller()`.
 
 What the library does not do: lists run to completion inside `sceGeListEnQueue`, so `Break`,
 `Continue` and the syncs succeed at once; `PspGeListArgs` (the fourth argument) is not read.
@@ -171,6 +189,7 @@ own:
 ```cpp
 #include "bpr/bpr.h"
 #include "bpr/platform.h"
+#include <cstdlib>
 
 static std::atomic<bool> g_game_done{false};
 static int game_done() { return g_game_done.load(); }
@@ -178,11 +197,12 @@ static int game_done() { return g_game_done.load(); }
 int main(int argc, char** argv) {
     // ... argument parsing and PspRuntime setup as now, without rt.host.init_window ...
     int code = 0;
+    // before the window: its thread calls psp_ctrl_set and psp_display_read from the start
+    psp_mem.ram = rt.ram.data(); psp_mem.vram = rt.vram.data(); psp_mem.scratch = rt.spad.data();
+    psp_gfx_host host{gfx_call, gfx_wait_vblank, gfx_ctrl, &rt};
+    psp_gfx_init(&host);
     const bool window = !headless && bpr_window_open("PSPRecomp-AutoToolkit Runtime", 0) == 0;
     auto game = [&] {
-        psp_mem.ram = rt.ram.data(); psp_mem.vram = rt.vram.data(); psp_mem.scratch = rt.spad.data();
-        psp_gfx_host host{gfx_call, gfx_wait_vblank, gfx_ctrl, &rt};
-        psp_gfx_init(&host);
         if (bpr_backend.init(480, 272) == 0) psp_render_use(&bpr_backend);  // else: software
         psp_register_game_symbols(rt);
         code = rt.run(PSP_GAME_ENTRY, PSP_GAME_GP);
@@ -208,9 +228,10 @@ int main(int argc, char** argv) {
   with `SDL_PROP_THREAD_CREATE_STACKSIZE_NUMBER` works everywhere SDL does.
 - `gfx_wait_vblank` can stop the game once the user closes the window: when `bpr_window_closed()`
   is nonzero, set `g_gfx_cpu->running = false`.
-- `psp_window.cpp`'s `present_vram` and `pump_messages` are no longer needed. Audio can stay as it
-  is, or move to `bpr_audio_start(44100, 1024, fill)`, whose `fill` pulls from a buffer that
-  `sceAudioOutputBlocking` pushes into.
+- `psp_window.cpp`'s `present_vram` and `pump_messages` are no longer needed. On Windows audio can
+  stay on its `waveOut` code; elsewhere it moves to `bpr_audio_start(44100, 1024, fill)`, whose
+  `fill` pulls from a buffer that `sceAudioOutputBlocking` pushes into (see
+  [Linux and macOS](#linux-and-macos)).
 - BPR is a CMake project that fetches SDL3, miniz, bcdec and Basis Universal on its first
   configure. Build it with `BPR_PSPRECOMP_DIR` set to this library's folder and link `baiser`:
 
@@ -225,6 +246,32 @@ target_link_libraries(recompiled_psp PRIVATE baiser psprecomp)
 BPR's own [usage guide](https://github.com/vVKamiVv/BaiserPortableRenderer/blob/main/docs/usage.md)
 covers its options (resolution, MSAA, texture packs) and `BPR_CHECK=1`, which compares each GPU
 frame with the software rasterizer's.
+
+## Linux and macOS
+
+The runtime's PSP side is Windows-only in three places. Step 4 removes them, with the changes
+listed under each:
+
+- **The window.** `psp_window.cpp` uses Win32 throughout: `CreateWindowA` and `StretchDIBits` for
+  the picture, `joyGetPosEx` for the gamepad, `waveOut` for sound. BPR's SDL3 layer
+  (`bpr/platform.h`) gives the window, gamepads and audio on Windows, Linux and macOS, drawing
+  with Metal on macOS and Vulkan on Linux. `psp_window.cpp` includes `<windows.h>` unguarded, so
+  off Windows it leaves the build, and with it `PspHostPlatform`: `~PspRuntime` stops calling
+  `host.shutdown()`, and `sceAudioOutputBlocking` and `sceAudioOutputPannedBlocking` push into a
+  buffer that `bpr_audio_start`'s `fill` pulls from, in place of `host.play_audio_pcm16`.
+- **The build.** `psp_recomp_pipeline.py` calls `g++ ... -luser32 -lgdi32 -lwinmm -o
+  recompiled_psp.exe` directly. The `CMakeLists.txt` it writes puts those libraries under
+  `if(WIN32)` but lists `psp_window.cpp` in `add_executable` unconditionally. Building through that
+  CMake file works on all three once `psp_window.cpp` is dropped from `add_executable` (or kept
+  under `if(WIN32)` for the no-BPR path) and the lines from step 1 and step 4 are added.
+- **The main thread.** macOS requires the window on the main thread, and the runtime runs the
+  game there, pumping messages inside `sceDisplayWaitVblankStart`. With step 4 the game runs on a
+  thread of its own and `bpr_window_run` keeps the main thread, as BPR expects.
+
+The rest of `psp_runtime.cpp` and the recompiled code are portable as they stand (`memcpy`,
+`std::bit_cast`, `__builtin_bswap32`, a little-endian host). This library has no
+platform-specific code; its tests pass with MSVC and MinGW GCC on Windows, and Linux and macOS
+builds are not yet tested.
 
 ## Licences
 

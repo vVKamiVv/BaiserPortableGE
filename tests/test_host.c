@@ -28,7 +28,10 @@ static int failures;
 #define LIST   0x08800000u
 #define VERTS  0x08810000u
 #define CBDATA 0x08820000u
+#define LIST2  0x08801000u
+#define LIST3  0x08802000u
 #define GAME_CB 0x08900000u     /* where the game's callback would be */
+#define GAME_SIG 0x08900100u    /* and its signal callback */
 #define STRIDE 512
 
 /* ---- the fake host ---------------------------------------------------------- */
@@ -41,6 +44,9 @@ static struct {
     uint32_t buttons;
     uint8_t ax, ay;
     int user_ok;
+    int reenter, depth, max_depth;     /* the callback makes sceGe calls itself */
+    int32_t reenter_cbid;
+    uint32_t tokens[8], funcs[8];
 } host_state;
 
 static uint8_t *host_ptr(uint32_t addr) {       /* the host's own translation */
@@ -55,9 +61,18 @@ static uint32_t r32(uint32_t addr) { uint32_t v; memcpy(&v, host_ptr(addr), 4); 
 
 static void host_call(void *user, uint32_t func, uint32_t a0, uint32_t a1, uint32_t a2) {
     host_state.user_ok = user == &host_state;
+    if (host_state.calls < 8) { host_state.tokens[host_state.calls] = a0; host_state.funcs[host_state.calls] = func; }
     host_state.calls++;
     host_state.func = func;
     host_state.a0 = a0; host_state.a1 = a1; host_state.a2 = a2;
+    if (host_state.reenter) {
+        if (++host_state.depth > host_state.max_depth) host_state.max_depth = host_state.depth;
+        if (a0 == 0x55)             /* the signal's callback starts another list */
+            psp_ge_list_enqueue(LIST2, 0, host_state.reenter_cbid, 0);
+        psp_ge_draw_sync(0);
+        psp_ge_callbacks();         /* as a host's dispatch does after each sceGe call */
+        host_state.depth--;
+    }
 }
 static unsigned host_wait_vblank(void *user) { (void)user; host_state.vblank_waits++; return 2; }
 static void host_ctrl(void *user, uint32_t buttons, uint8_t ax, uint8_t ay) {
@@ -143,6 +158,32 @@ int main(void) {
     CHECK(host_state.calls == 1, "delivered once: %d", host_state.calls);
     CHECK(psp_ge_unset_callback(cbid) == 0 && psp_ge_unset_callback(16) == 0x80000100u, "unset");
 
+    /* A callback that makes sceGe calls of its own brings the host back to
+     * psp_ge_callbacks, which returns at once; what the callback raised (here
+     * a second list's FINISH) runs after it, in the outer call. The signal
+     * callback goes through the host like the finish one. */
+    w32(CBDATA, GAME_SIG); w32(CBDATA + 4, 0x77);
+    host_state.reenter_cbid = (int32_t)psp_ge_set_callback(CBDATA);
+    w32(LIST3,      (0x0Eu << 24) | (0x02u << 16) | 0x55);  /* SIGNAL CONTINUE, token 0x55 */
+    w32(LIST3 + 4,   0x0Cu << 24);                          /* END */
+    w32(LIST3 + 8,  (0x0Fu << 24) | 11);                    /* FINISH, token 11 */
+    w32(LIST3 + 12,  0x0Cu << 24);
+    w32(LIST2,      (0x0Fu << 24) | 10);                    /* the second list: FINISH, token 10 */
+    w32(LIST2 + 4,   0x0Cu << 24);
+    host_state.calls = 0;
+    host_state.reenter = 1;
+    psp_ge_list_enqueue(LIST3, 0, host_state.reenter_cbid, 0);
+    psp_ge_callbacks();
+    host_state.reenter = 0;
+    CHECK(host_state.calls == 3 && host_state.max_depth == 1, "three callbacks, none nested: %d, depth %d",
+          host_state.calls, host_state.max_depth);
+    CHECK(host_state.tokens[0] == 0x55 && host_state.funcs[0] == GAME_SIG &&
+          host_state.tokens[1] == 11 && host_state.funcs[1] == GAME_CB &&
+          host_state.tokens[2] == 10 && host_state.funcs[2] == GAME_CB,
+          "signal 0x55, finish 11, then the second list's finish 10: %X %X %X",
+          host_state.tokens[0], host_state.tokens[1], host_state.tokens[2]);
+    psp_ge_unset_callback((uint32_t)host_state.reenter_cbid);
+
     /* A size that would wrap the bounds check past the region's end. */
     CHECK(psp_mem_ptr(LIST, 0xFFFFFFF0u) == NULL && psp_mem_ptr(FB + 16, 0xFFFFFFF0u) == NULL,
           "a huge size is out of range, not wrapped");
@@ -174,6 +215,15 @@ int main(void) {
     psp_mem_free();
     CHECK(psp_mem.ram == NULL && psp_mem_ptr(LIST, 4) == NULL, "regions released");
     CHECK(r32(LIST) == (0x10u << 24 | ((VERTS >> 8) & 0xFF0000)), "the host's RAM is still the host's");
+
+    /* psp_mem_init, then a host buffer in place of one region: psp_mem_free
+     * frees the library's own, not the host's (a wrong free would crash the
+     * frees below). */
+    CHECK(psp_mem_init() == 0, "psp_mem_init");
+    psp_mem.ram = host_state.ram;
+    psp_mem_free();
+    CHECK(psp_mem.ram == NULL && r32(LIST) == (0x10u << 24 | ((VERTS >> 8) & 0xFF0000)),
+          "the host's buffer survives psp_mem_free");
 
     free(host_state.ram);
     free(host_state.vram);
