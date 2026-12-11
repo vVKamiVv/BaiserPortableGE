@@ -15,6 +15,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* A vertex after format decoding: screen space, colour resolved, texture
  * coordinates in texels (through mode addresses texels directly). Colours
  * here and below are 0xAABBGGRR, the GE's own byte order. */
@@ -258,5 +262,9 @@ uint32_t psp_tex_fetch(const psp_draw_state *st, int x, int y);
  * filter bilinearly; *level and *frac (1/16, toward level + 1) may be NULL. */
 int psp_tex_select(const psp_draw_state *st, float dudx, float dvdy, float w, int *level, int *frac);
 uint64_t psp_render_unsupported_texels(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
