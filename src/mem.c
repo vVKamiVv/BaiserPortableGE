@@ -44,14 +44,15 @@ static void bad_access(uint32_t addr, int write, int width) {
     psp_mem_bad_access++;
 }
 
-static int g_owned;     /* psp_mem's regions are psp_mem_init's, not a host's */
+/* What psp_mem_init allocated, kept apart from psp_mem: a host may point
+ * psp_mem at its own buffers afterwards, and those stay the host's. */
+static psp_memory g_owned;
 
 int psp_mem_init(void) {
     psp_mem_free();
-    g_owned = 1;
-    psp_mem.ram     = (uint8_t *)calloc(1, PSP_RAM_SIZE);
-    psp_mem.vram    = (uint8_t *)calloc(1, PSP_VRAM_SIZE);
-    psp_mem.scratch = (uint8_t *)calloc(1, PSP_SCRATCH_SIZE);
+    psp_mem.ram     = g_owned.ram     = (uint8_t *)calloc(1, PSP_RAM_SIZE);
+    psp_mem.vram    = g_owned.vram    = (uint8_t *)calloc(1, PSP_VRAM_SIZE);
+    psp_mem.scratch = g_owned.scratch = (uint8_t *)calloc(1, PSP_SCRATCH_SIZE);
     if (!psp_mem.ram || !psp_mem.vram || !psp_mem.scratch) {
         psp_mem_free();
         return -1;
@@ -61,12 +62,10 @@ int psp_mem_init(void) {
 }
 
 void psp_mem_free(void) {
-    if (g_owned) {
-        free(psp_mem.ram);
-        free(psp_mem.vram);
-        free(psp_mem.scratch);
-        g_owned = 0;
-    }
+    free(g_owned.ram);
+    free(g_owned.vram);
+    free(g_owned.scratch);
+    memset(&g_owned, 0, sizeof g_owned);
     psp_mem.ram = psp_mem.vram = psp_mem.scratch = NULL;
 }
 

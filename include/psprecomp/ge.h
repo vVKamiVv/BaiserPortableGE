@@ -49,7 +49,7 @@ typedef struct {
 
 /* Copies `host` (NULL: none) and resets the GE and the display. Call after
  * psp_mem points at the host's memory and before the game's first sceGe
- * call. */
+ * call, and before starting a window thread that calls psp_ctrl_set. */
 void psp_gfx_init(const psp_gfx_host *host);
 
 /* Input for the game, as BaiserPortableRenderer's window reports it: goes to
@@ -74,7 +74,9 @@ uint32_t psp_ge_edram_get_size(void);                                           
 
 /* Runs the signal and finish callbacks the lists raised since the last call,
  * through the host's call. On the PSP they are interrupts: call this where the
- * host delivers interrupts, or, with none, after each sceGe call returns. */
+ * host delivers interrupts, or, with none, after each sceGe call returns. A
+ * call made from inside a callback returns at once; the outer one runs what
+ * the callback raised. */
 void psp_ge_callbacks(void);
 
 /* ---- sceDisplay ------------------------------------------------------------ */

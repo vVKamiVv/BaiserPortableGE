@@ -203,6 +203,7 @@ typedef struct {
 static struct { uint32_t sig_func, sig_arg, fin_func, fin_arg; int used; } g_cb[16];
 static struct { int cbid, finish; uint32_t token, next; } g_pend[64];
 static int g_npend;
+static int g_delivering;   /* psp_ge_callbacks is running them */
 
 static void raise_cb(const ge_queue *q, int finish, uint32_t token, uint32_t next) {
     if (q->cbid < 0 || q->cbid >= 16 || !g_cb[q->cbid].used) return;
@@ -432,6 +433,7 @@ void psp_ge_reset(void) {
     memset(g_queue, 0, sizeof g_queue);
     memset(g_cb, 0, sizeof g_cb);
     g_npend = 0;
+    g_delivering = 0;          /* a host call that never returned left it set */
     memset(&g_ge, 0, sizeof g_ge);
     memset(&g_ds, 0, sizeof g_ds);
     memset(&g_ds_last, 0, sizeof g_ds_last);
@@ -1211,8 +1213,13 @@ static void signal_end(ge_queue *q, uint32_t sig, uint32_t end) {
 }
 
 /* Runs the callbacks SIGNAL and FINISH raised, as interrupts, through the
- * host, which keeps the guest's registers as they were around each. */
+ * host, which keeps the guest's registers as they were around each. A
+ * callback's own sceGe calls bring the host back here: that nested call
+ * returns at once (as psprecomp's interrupt delivery did), and the callbacks
+ * they raised run in this loop, which reads g_npend afresh. */
 void psp_ge_callbacks(void) {
+    if (g_delivering) return;
+    g_delivering = 1;
     for (int i = 0; i < g_npend; i++) {
         const int id = g_pend[i].cbid;
         if (!g_cb[id].used) continue;
@@ -1224,6 +1231,7 @@ void psp_ge_callbacks(void) {
         g_ge.callbacks++;
     }
     g_npend = 0;
+    g_delivering = 0;
 }
 
 /* BBOX: whether any of `count` vertices at VADDR can reach the drawing area
