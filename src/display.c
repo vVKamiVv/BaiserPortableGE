@@ -16,6 +16,7 @@
 #include "psprecomp/ge.h"
 #include "psprecomp/mem.h"
 #include "psprecomp/render.h"
+#include "atomic64.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -29,11 +30,16 @@
 #define PSP_DISPLAY_PIXEL_FORMAT_4444 2
 #define PSP_DISPLAY_PIXEL_FORMAT_8888 3
 
-static uint32_t g_fb_addr;
-static uint32_t g_fb_width;      /* in pixels, the stride -- usually 512 */
-static uint32_t g_fb_format;
+/* The front buffer as one word, so a window's thread reading it never pairs one
+ * call's address with another's stride or format: addr | stride << 32 | format << 48.
+ * The stride is in pixels, usually 512. */
+static volatile uint64_t g_fb;
 static uint32_t g_mode, g_mode_w, g_mode_h;
-static uint64_t g_vblank_count;
+static volatile uint64_t g_vblank_count;
+
+static uint64_t fb_pack(uint32_t addr, uint32_t stride, uint32_t fmt) {
+    return addr | (uint64_t)(stride & 0xFFFF) << 32 | (uint64_t)(fmt & 0xFF) << 48;
+}
 
 /* The host's side (ge.h), here for display.c's vblank wait and ge.c's
  * callbacks. */
@@ -51,17 +57,15 @@ void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay) {
 }
 
 void psp_display_reset(void) {
-    g_fb_addr = 0;
-    g_fb_width = 512;
-    g_fb_format = PSP_DISPLAY_PIXEL_FORMAT_8888;
+    a64_store(&g_fb, fb_pack(0, 512, PSP_DISPLAY_PIXEL_FORMAT_8888));
     g_mode = 0;
     g_mode_w = PSP_SCREEN_W;
     g_mode_h = PSP_SCREEN_H;
-    g_vblank_count = 0;
+    a64_store(&g_vblank_count, 0);
 }
 
-uint64_t psp_display_vblanks(void) { return g_vblank_count; }
-uint32_t psp_display_framebuffer(void) { return g_fb_addr; }
+uint64_t psp_display_vblanks(void) { return a64_load(&g_vblank_count); }
+uint32_t psp_display_framebuffer(void) { return (uint32_t)a64_load(&g_fb); }
 
 /* Write the current framebuffer as a binary PPM. Returns 0 on success, -1 if
  * no framebuffer has been set yet (which is itself worth knowing during
@@ -86,7 +90,8 @@ int psp_display_capture(const char *path) {
  * runs: a frame being drawn into the *back* buffer is never seen, which is the
  * point of the game double-buffering. */
 int psp_display_read(uint32_t *out) {
-    const uint32_t addr = g_fb_addr, stride = g_fb_width, fmt = g_fb_format;
+    const uint64_t fb = a64_load(&g_fb);
+    const uint32_t addr = (uint32_t)fb, stride = (uint32_t)(fb >> 32) & 0xFFFF, fmt = (uint32_t)(fb >> 48) & 0xFF;
     if (!addr) return -1;
     const int bpp = (fmt == PSP_DISPLAY_PIXEL_FORMAT_8888) ? 4 : 2;
     psp_mem_vram_quiet(+1);              /* scanout, not the game's CPU */
@@ -112,12 +117,10 @@ uint32_t psp_display_set_mode(uint32_t mode, uint32_t width, uint32_t height) {
 
 uint32_t psp_display_set_frame_buf(uint32_t addr, uint32_t width, uint32_t fmt, uint32_t sync) {
     (void)sync;
-    g_fb_addr   = addr;
-    g_fb_width  = width;
-    g_fb_format = fmt;
-    if (!g_fb_width) g_fb_width = 512;
-    psp_ge_vram_flip(g_fb_addr, g_fb_width, g_fb_format);
-    psp_render_current()->present(g_fb_addr, g_fb_width, (int)g_fb_format);
+    if (!width) width = 512;
+    a64_store(&g_fb, fb_pack(addr, width, fmt));
+    psp_ge_vram_flip(addr, width, fmt);
+    psp_render_current()->present(addr, width, (int)fmt);
     return 0;
 }
 
@@ -128,6 +131,6 @@ uint32_t psp_display_set_frame_buf(uint32_t addr, uint32_t width, uint32_t fmt, 
  * most useful single number during bring-up, because it tells whether the
  * game is looping or stuck. */
 uint32_t psp_display_wait_vblank(void) {
-    g_vblank_count += psp_gfx_host_now.wait_vblank ? psp_gfx_host_now.wait_vblank(psp_gfx_host_now.user) : 1;
+    a64_add(&g_vblank_count, psp_gfx_host_now.wait_vblank ? psp_gfx_host_now.wait_vblank(psp_gfx_host_now.user) : 1);
     return 0;
 }

@@ -5,6 +5,7 @@
 
 #include "psprecomp/mem.h"
 #include "psprecomp/render.h"
+#include "atomic64.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,9 +43,8 @@ static void note_vram(uint32_t addr, uint32_t width, int write) {
 /* Unmapped accesses are counted, and the first few printed: the addresses are
  * what identify the code that went wrong. */
 static void bad_access(uint32_t addr, int write, int width) {
-    if (psp_mem_bad_access < 32)
+    if (a64_add(&psp_mem_bad_access, 1) < 32)        /* the window's thread reads memory too */
         fprintf(stderr, "psp: bad %s%d at 0x%08X\n", write ? "write" : "read", width * 8, addr);
-    psp_mem_bad_access++;
 }
 
 /* What psp_mem_init allocated, kept apart from psp_mem: a host may point
