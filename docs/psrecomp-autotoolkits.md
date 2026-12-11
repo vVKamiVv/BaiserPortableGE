@@ -1,14 +1,18 @@
 # Using BaiserPortableGE in PSRecomp-AutoToolkits
 
 How the PSP runtime of [PSRecomp-AutoToolkits](https://github.com/Vorlain/PSRecomp-AutoToolkits)
-(`psp/runtime/`, checked at commit 2ab9dca) can draw through this library, and through
+(`psp/runtime/`, checked at commit e7f6189) can draw through this library, and through
 [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer) (BPR) on the GPU.
 
-The runtime today stubs the GE: `sceGeEdramGetAddr`/`GetSize` return constants, every other
-`sceGe*` call returns 0, and `sceDisplaySetFrameBuf` and `sceDisplayWaitVblankStart` copy VRAM to
-a GDI window (`psp_window.cpp`). A game that draws through the GE shows nothing. With this library
-the display lists run, the software rasterizer draws them into the runtime's own VRAM, and BPR can
-take over the drawing and the window.
+The runtime has a GE of its own: class `PspGeGpu` (`psp_ge_gpu.h`, `psp_ge_gpu.cpp`), held as
+`PspRuntime::gpu`. `dispatch_hle` sends `sceGeListEnQueue` and `sceGeListEnQueueHead` to
+`gpu.enqueue_list`, which runs the list at once, and `sceGeListUpdateStallAddr` to
+`gpu.execute_list`; `sceGeListSync` and `sceGeDrawSync` return 0, and `sceGeSetCallback` is not
+handled. `PspGeGpu` draws into `rt.vram` on the CPU, and `sceDisplaySetFrameBuf` and
+`sceDisplayWaitVblankStart` copy VRAM to a GDI window (`psp_window.cpp`).
+
+This library takes `PspGeGpu`'s place. Its software rasterizer draws into the same `rt.vram`, it
+runs the game's GE callbacks, and BPR plugs into it to draw on the GPU and to replace the window.
 
 Four changes, each below:
 
@@ -36,6 +40,13 @@ src/ge.c src/display.c src/render.c src/mem.c`) and the objects added to the lin
 the GPU against it bit for bit.
 
 The headers have `extern "C"` guards, so `psp_runtime.cpp` includes them directly.
+
+`PspGeGpu` leaves the build: `psp_ge_gpu.cpp` comes out of the pipeline's file list (`rt_files`),
+its `g++` command and the generated `add_executable`, and `psp_runtime.h` drops its
+`#include "psp_ge_gpu.h"` and the `gpu` member. Two uses of `gpu` go with it: `~PspRuntime`
+calls `gpu.write_audit_report("ge_render_audit.txt")`, and `main.cpp`'s `--ge-audit` sets
+`rt.gpu.audit_enabled`. The library's counterpart is `psp_ge_dump_stats(FILE*)`, which reports
+lists, commands, primitives and every command it does not decode.
 
 ## 2. Memory and the host
 
@@ -125,8 +136,10 @@ into `rt.vram` and none of this is needed.
 
 `dispatch_hle` matches imports by name. One function handles every graphics call, with arguments
 in `$a0`-`$a3` (`cpu.r[4]`-`cpu.r[7]`) and the result in `$v0` (`cpu.r[2]`); `dispatch_hle` calls
-it first and returns if it took the call. It replaces the existing `sceGeEdramGetAddr`,
-`sceGeEdramGetSize`, `sceDisplaySetFrameBuf` and `sceDisplayWaitVblankStart` branches.
+it first and returns if it took the call. It replaces the existing branches for
+`sceGeEdramGetAddr`, `sceGeEdramGetSize`, `sceGeListEnQueue`/`EnQueueHead` (`gpu.enqueue_list`),
+`sceGeListUpdateStallAddr` (`gpu.execute_list`), `sceGeListSync`/`sceGeDrawSync`,
+`sceDisplaySetFrameBuf` and `sceDisplayWaitVblankStart`/`StartCB`.
 
 ```cpp
 static bool dispatch_gfx(const std::string& fn, PspCpu& cpu) {
@@ -257,8 +270,11 @@ listed under each:
   (`bpr/platform.h`) gives the window, gamepads and audio on Windows, Linux and macOS, drawing
   with Metal on macOS and Vulkan on Linux. `psp_window.cpp` includes `<windows.h>` unguarded, so
   off Windows it leaves the build, and with it `PspHostPlatform`: `~PspRuntime` stops calling
-  `host.shutdown()`, and `sceAudioOutputBlocking` and `sceAudioOutputPannedBlocking` push into a
-  buffer that `bpr_audio_start`'s `fill` pulls from, in place of `host.play_audio_pcm16`.
+  `host.shutdown()`, and the audio mixer (`PspAudioMixer`, `psp_audio_mixer.cpp`) pushes into a
+  buffer that `bpr_audio_start`'s `fill` pulls from, in place of `host.play_audio_pcm16`, which it
+  calls in `output_samples` (`sceAudioOutput*`) and `bgm_decode_frame` (the MP3 and Atrac
+  streams); `dispatch_hle` also calls it after `__sceSasCore`. (Its MP3/AAC/ATRAC3+ decoding uses
+  Windows Media Foundation, which needs a replacement off Windows of its own.)
 - **The build.** `psp_recomp_pipeline.py` calls `g++ ... -luser32 -lgdi32 -lwinmm -o
   recompiled_psp.exe` directly. The `CMakeLists.txt` it writes puts those libraries under
   `if(WIN32)` but lists `psp_window.cpp` in `add_executable` unconditionally. Building through that

@@ -495,7 +495,7 @@ void psp_ge_dump_stats(FILE *out) {
         fprintf(out, "    bounding boxes: %llu tested, %llu skipped by BJUMP\n",
                 (unsigned long long)g_ge.bboxes, (unsigned long long)g_ge.bjumps);
     if (g_ge.signals || g_ge.callbacks || g_ge.callbacks_unresolved)
-        fprintf(out, "    signals: %llu; callbacks run: %llu (%llu not recompiled functions)\n",
+        fprintf(out, "    signals: %llu; callbacks run: %llu (%llu dropped: the host has no call)\n",
                 (unsigned long long)g_ge.signals, (unsigned long long)g_ge.callbacks,
                 (unsigned long long)g_ge.callbacks_unresolved);
     if (g_ge.patches)
