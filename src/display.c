@@ -10,7 +10,8 @@
  * front buffer, and compare it against the same frame from an emulator.
  */
 
-#include "psprecomp/hle.h"
+#include "psprecomp/ge.h"
+#include "psprecomp/mem.h"
 #include "psprecomp/render.h"
 
 #include <stdio.h>
@@ -31,6 +32,21 @@ static uint32_t g_fb_format;
 static uint32_t g_mode, g_mode_w, g_mode_h;
 static uint64_t g_vblank_count;
 
+/* The host's side (ge.h), here for display.c's vblank wait and ge.c's
+ * callbacks. */
+psp_gfx_host psp_gfx_host_now;
+
+void psp_gfx_init(const psp_gfx_host *host) {
+    if (host) psp_gfx_host_now = *host;
+    else memset(&psp_gfx_host_now, 0, sizeof psp_gfx_host_now);
+    psp_ge_reset();
+    psp_display_reset();
+}
+
+void psp_ctrl_set(uint32_t buttons, uint8_t ax, uint8_t ay) {
+    if (psp_gfx_host_now.ctrl) psp_gfx_host_now.ctrl(psp_gfx_host_now.user, buttons, ax, ay);
+}
+
 void psp_display_reset(void) {
     g_fb_addr = 0;
     g_fb_width = 512;
@@ -40,8 +56,6 @@ void psp_display_reset(void) {
     g_mode_h = PSP_SCREEN_H;
     g_vblank_count = 0;
 }
-
-void psp_display_init(void) { psp_display_reset(); }
 
 uint64_t psp_display_vblanks(void) { return g_vblank_count; }
 uint32_t psp_display_framebuffer(void) { return g_fb_addr; }
@@ -86,41 +100,31 @@ int psp_display_read(uint32_t *out) {
 
 /* ---- the calls ----------------------------------------------------------- */
 
-static void hle_SetMode(void) {
-    g_mode   = psp_arg(0);
-    g_mode_w = psp_arg(1);
-    g_mode_h = psp_arg(2);
-    psp_ret(SCE_KERNEL_ERROR_OK);
+uint32_t psp_display_set_mode(uint32_t mode, uint32_t width, uint32_t height) {
+    g_mode   = mode;
+    g_mode_w = width;
+    g_mode_h = height;
+    return 0;
 }
 
-static void hle_SetFrameBuf(void) {
-    /* (topaddr, bufferwidth, pixelformat, sync) */
-    g_fb_addr   = psp_arg(0);
-    g_fb_width  = psp_arg(1);
-    g_fb_format = psp_arg(2);
+uint32_t psp_display_set_frame_buf(uint32_t addr, uint32_t width, uint32_t fmt, uint32_t sync) {
+    (void)sync;
+    g_fb_addr   = addr;
+    g_fb_width  = width;
+    g_fb_format = fmt;
     if (!g_fb_width) g_fb_width = 512;
     psp_ge_vram_flip(g_fb_addr, g_fb_width, g_fb_format);
     psp_render_current()->present(g_fb_addr, g_fb_width, (int)g_fb_format);
-    psp_ret(SCE_KERNEL_ERROR_OK);
+    return 0;
 }
 
-/* There is no scanout, so a vblank wait does not wait for one: it bumps the
- * counter and gives the CPU away. A game's main loop is usually
- * `render(); WaitVblank();`, which means this counter is the frame number --
- * the most useful single number to have during bring-up, because it tells you
- * whether the game is looping or stuck -- and the yield is what lets the
- * threads that feed that loop run. */
-static void hle_WaitVblank(void) {
-    /* A frame boundary is the guest asking for time to pass, so it is the third
-     * point where an interrupt is delivered (src/hle/intrman.c) -- and, on one
-     * CPU, the most natural place to hand the CPU over. */
-    g_vblank_count += psp_threadman_frame_wait();
-    psp_ret(SCE_KERNEL_ERROR_OK);
-}
-
-void psp_display_register(void) {
-    psp_hle_register(0x0E20F177, "sceDisplay", "sceDisplaySetMode",           hle_SetMode);
-    psp_hle_register(0x289D82FE, "sceDisplay", "sceDisplaySetFrameBuf",       hle_SetFrameBuf);
-    psp_hle_register(0x36CDFADE, "sceDisplay", "sceDisplayWaitVblank",        hle_WaitVblank);
-    psp_hle_register(0x46F186C3, "sceDisplay", "sceDisplayWaitVblankStartCB", hle_WaitVblank);
+/* There is no scanout, so a vblank wait does not wait for one: the host
+ * decides what passing a vblank means (pacing, other guest threads) and the
+ * counter moves by what it reports. A game's main loop is usually
+ * `render(); WaitVblank();`, which makes this counter the frame number -- the
+ * most useful single number during bring-up, because it tells whether the
+ * game is looping or stuck. */
+uint32_t psp_display_wait_vblank(void) {
+    g_vblank_count += psp_gfx_host_now.wait_vblank ? psp_gfx_host_now.wait_vblank(psp_gfx_host_now.user) : 1;
+    return 0;
 }

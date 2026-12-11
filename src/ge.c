@@ -24,8 +24,8 @@
  * before any pixel is trusted.
  */
 
-#include "psprecomp/dispatch.h"
-#include "psprecomp/hle.h"
+#include "psprecomp/ge.h"
+#include "psprecomp/mem.h"
 #include "psprecomp/render.h"
 
 #include <math.h>
@@ -162,6 +162,15 @@
 #define GE_TRXDPOS      0xEC
 #define GE_TRXSIZE      0xEE
 
+/* What the calls return, as the PSP's kernel does. */
+#define SCE_KERNEL_ERROR_OK            0
+#define SCE_KERNEL_ERROR_NO_MEMORY     0x80020190u
+#define SCE_KERNEL_ERROR_UNKNOWN_UID   0x800201A2u
+#define SCE_KERNEL_ERROR_OUT_OF_MEMORY 0x80000022u
+#define SCE_KERNEL_ERROR_INVALID_ID    0x80000100u
+
+extern psp_gfx_host psp_gfx_host_now;   /* display.c */
+
 #define MAX_QUEUES 8
 #define GE_STACK   32         /* PPSSPP's per-list call stack */
 
@@ -188,7 +197,7 @@ typedef struct {
 } ge_queue;
 
 /* sceGeSetCallback's slots (PPSSPP's sceGe: 16), and the callbacks raised by
- * SIGNAL and FINISH, waiting for the next interrupt delivery (intrman.c):
+ * SIGNAL and FINISH, waiting for the host to deliver them (psp_ge_callbacks):
  * func(token, arg, address after the END). The slot is read at delivery, as
  * the interrupt's handler is: one unset in between runs nothing. */
 static struct { uint32_t sig_func, sig_arg, fin_func, fin_arg; int used; } g_cb[16];
@@ -212,7 +221,7 @@ static uint32_t ge_addr(const ge_queue *q, uint32_t arg) {
     return (q->offset + (q->base | arg)) & 0x0FFFFFFFu;
 }
 
-static uint64_t g_unsupported;     /* vertices in a format we do not read */
+static uint64_t g_unsupported;     /* vertices in a format not read here */
 
 /* Draw state handed to the backend with every primitive, and the raw words it
  * is decoded from where one value spans two commands. */
@@ -399,7 +408,7 @@ static int light_cmd(uint32_t cmd, uint32_t arg) {
 
 /* The GE's work in CPU cycles, PPSSPP's estimate (its GPUCommon): two a command, a
  * per-vertex transform cost a primitive, 1.6 a byte of a block transfer. PSP-speed
- * timing adds it to the CPU's (psp_ge_cycles, hle.h). */
+ * timing adds it to the CPU's (psp_ge_cycles, ge.h). */
 uint64_t psp_ge_cycles;
 
 /* Tracked state, and the counters that make the report worth reading. */
@@ -461,8 +470,6 @@ void psp_ge_reset(void) {
     g_next_id = 0x00080000u;
 }
 
-void psp_ge_init(void) { psp_ge_reset(); }
-
 void psp_ge_dump_stats(FILE *out) {
     fprintf(out, "GE: %llu lists, %llu commands, %llu finishes\n",
             (unsigned long long)g_ge.lists,
@@ -520,7 +527,7 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
  *    Transformed vertices are lit (four lights, per vertex) and get a depth.
  *    Morphed vertices blend their sets by MW0-7, then skinned ones their
  *    bone matrices. The texture matrix gives projected texture coordinates;
- *    patches are tessellated here (docs/RENDERER.md, "Later GE features").
+ *    patches are tessellated here (psprecomp's docs/RENDERER.md, "Later GE features").
  *    Near-plane clipping is the backend's.
  *  - Position, normal and texture coordinates as 8- or 16-bit or float;
  *    colour as 8888, the 16-bit formats, or none; 8- or 16-bit indices.
@@ -863,11 +870,10 @@ void psp_ge_vram_flip(uint32_t addr, uint32_t width, uint32_t fmt) {
     vram_note(((uint64_t)'D' << 56) | ((uint64_t)voff(addr) << 24) | ((uint64_t)fmt << 20) | width, s);
     psp_vram_traffic *m = &psp_mem_vram;
     if (m->reads || m->writes) {
-        snprintf(s, sizeof s, "cpu reads %llu pages %08X fn %08X, writes %llu pages %08X fn %08X",
-                 (unsigned long long)m->reads, m->rpages, m->rfn,
-                 (unsigned long long)m->writes, m->wpages, m->wfn);
-        vram_note(((uint64_t)'C' << 56) | ((uint64_t)m->rpages << 24) ^ m->wpages ^
-                  ((uint64_t)m->rfn << 1) ^ ((uint64_t)m->wfn << 9), s);
+        snprintf(s, sizeof s, "cpu reads %llu pages %08X, writes %llu pages %08X",
+                 (unsigned long long)m->reads, m->rpages,
+                 (unsigned long long)m->writes, m->wpages);
+        vram_note(((uint64_t)'C' << 56) | (((uint64_t)m->rpages << 24) ^ m->wpages), s);
     }
     m->reads = m->writes = 0;
     m->rpages = m->wpages = 0;
@@ -1204,8 +1210,8 @@ static void signal_end(ge_queue *q, uint32_t sig, uint32_t end) {
     }
 }
 
-/* Runs the callbacks SIGNAL and FINISH raised, as interrupts: the guest's
- * registers saved around each, as psp_intr_tick does for its handlers. */
+/* Runs the callbacks SIGNAL and FINISH raised, as interrupts, through the
+ * host, which keeps the guest's registers as they were around each. */
 void psp_ge_callbacks(void) {
     for (int i = 0; i < g_npend; i++) {
         const int id = g_pend[i].cbid;
@@ -1213,14 +1219,8 @@ void psp_ge_callbacks(void) {
         const uint32_t func = g_pend[i].finish ? g_cb[id].fin_func : g_cb[id].sig_func;
         const uint32_t arg  = g_pend[i].finish ? g_cb[id].fin_arg : g_cb[id].sig_arg;
         if (!func) continue;
-        if (!psp_lookup(func)) { g_ge.callbacks_unresolved++; continue; }
-        psp_cpu_state saved = psp_cpu;
-        psp_cpu.r[PSP_REG_A0] = g_pend[i].token;
-        psp_cpu.r[PSP_REG_A1] = arg;
-        psp_cpu.r[PSP_REG_A2] = g_pend[i].next;
-        psp_cpu.r[PSP_REG_RA] = 0;
-        psp_call_from_host(func);
-        psp_cpu = saved;
+        if (!psp_gfx_host_now.call) { g_ge.callbacks_unresolved++; continue; }
+        psp_gfx_host_now.call(psp_gfx_host_now.user, func, g_pend[i].token, arg, g_pend[i].next);
         g_ge.callbacks++;
     }
     g_npend = 0;
@@ -1680,7 +1680,7 @@ static void walk_list(ge_queue *q) {
 
         default:
             if (light_cmd(cmd, arg)) break;
-            /* A real state command we do not decode individually. Counted --
+            /* A real state command not decoded individually. Counted --
              * and, for the first few, named. "240 commands not individually
              * decoded" hides whether the game is configuring a draw or just
              * poking state, which is the difference between a rendering bug
@@ -1701,92 +1701,87 @@ static ge_queue *find_queue(uint32_t id) {
     return NULL;
 }
 
-static void enqueue(int head) {
-    /* (list, stall, cbid, arg) */
+static uint32_t enqueue(uint32_t list, uint32_t stall, int32_t cbid, int head) {
     ge_queue *q = NULL;
     for (int i = 0; i < MAX_QUEUES; i++) if (!g_queue[i].used) { q = &g_queue[i]; break; }
-    if (!q) { psp_ret(SCE_KERNEL_ERROR_NO_MEMORY); return; }
+    if (!q) return SCE_KERNEL_ERROR_NO_MEMORY;
 
     memset(q, 0, sizeof *q);
     q->id    = g_next_id++;
-    q->list  = psp_arg(0) & ~3u;
-    q->stall = psp_arg(1) & ~3u;
-    q->cbid  = (int)psp_arg(2);
+    q->list  = list & ~3u;
+    q->stall = stall & ~3u;
+    q->cbid  = cbid;
     q->used  = 1;
     (void)head;
 
-    /* Hardware runs the list asynchronously. We run it here and finish before
+    /* Hardware runs the list asynchronously. It runs here and finishes before
      * returning, which is indistinguishable from the game's point of view
      * because every way it can observe progress -- ListSync, DrawSync -- then
      * reports completion. */
     if (trace_frame()) fprintf(stderr, "GE enqueue%s list %08X stall %08X\n", head ? "Head" : "", q->list, q->stall);
     run_list(q);
-    psp_ret(q->id);
+    return q->id;
 }
 
-static void hle_ListEnQueue(void)     { enqueue(0); }
-static void hle_ListEnQueueHead(void) { enqueue(1); }
+/* `arg` (PspGeListArgs: a context and a stack) is not read: the GE's state
+ * and call stack are kept here. */
+uint32_t psp_ge_list_enqueue(uint32_t list, uint32_t stall, int32_t cbid, uint32_t arg) {
+    (void)arg;
+    return enqueue(list, stall, cbid, 0);
+}
+uint32_t psp_ge_list_enqueue_head(uint32_t list, uint32_t stall, int32_t cbid, uint32_t arg) {
+    (void)arg;
+    return enqueue(list, stall, cbid, 1);
+}
 
-static void hle_ListUpdateStallAddr(void) {
-    uint32_t id = psp_arg(0);
+uint32_t psp_ge_list_update_stall_addr(uint32_t id, uint32_t stall) {
     ge_queue *q = find_queue(id);
     if (!q) {
         /* A list that already finished has released its slot; moving its
          * stall is harmless. An id never issued is an error. */
-        psp_ret(id >= 0x00080000u && id < g_next_id ? SCE_KERNEL_ERROR_OK
-                                                    : SCE_KERNEL_ERROR_UNKNOWN_UID);
-        return;
+        return id >= 0x00080000u && id < g_next_id ? SCE_KERNEL_ERROR_OK : SCE_KERNEL_ERROR_UNKNOWN_UID;
     }
-    q->stall = psp_arg(1) & ~3u;
+    q->stall = stall & ~3u;
     if (trace_frame()) fprintf(stderr, "GE stall %08X\n", q->stall);
     if (!q->done) run_list(q);          /* the new stall released more commands */
-    psp_ret(SCE_KERNEL_ERROR_OK);
+    return SCE_KERNEL_ERROR_OK;
 }
 
 /* Lists are complete by the time they are enqueued, so every sync succeeds
  * immediately. */
-static void hle_ListSync(void) { if (trace_frame()) fprintf(stderr, "GE listsync\n"); psp_ret(SCE_KERNEL_ERROR_OK); }
-static void hle_DrawSync(void) { if (trace_frame()) fprintf(stderr, "GE drawsync\n"); psp_ret(SCE_KERNEL_ERROR_OK); }
+uint32_t psp_ge_list_sync(uint32_t id, uint32_t mode) {
+    (void)id; (void)mode;
+    if (trace_frame()) fprintf(stderr, "GE listsync\n");
+    return SCE_KERNEL_ERROR_OK;
+}
+uint32_t psp_ge_draw_sync(uint32_t mode) {
+    (void)mode;
+    if (trace_frame()) fprintf(stderr, "GE drawsync\n");
+    return SCE_KERNEL_ERROR_OK;
+}
 
-static void hle_Break(void)    { psp_ret(SCE_KERNEL_ERROR_OK); }
-static void hle_Continue(void) { psp_ret(SCE_KERNEL_ERROR_OK); }
+uint32_t psp_ge_break(uint32_t mode, uint32_t param) { (void)mode; (void)param; return SCE_KERNEL_ERROR_OK; }
+uint32_t psp_ge_continue(void) { return SCE_KERNEL_ERROR_OK; }
 
 /* PspGeCallbackData: signal_func, signal_arg, finish_func, finish_arg. */
-static void hle_SetCallback(void) {
-    const uint32_t a = psp_arg(0);
+uint32_t psp_ge_set_callback(uint32_t data) {
     for (int i = 0; i < 16; i++) {
         if (g_cb[i].used) continue;
-        g_cb[i].sig_func = psp_read32(a);
-        g_cb[i].sig_arg  = psp_read32(a + 4);
-        g_cb[i].fin_func = psp_read32(a + 8);
-        g_cb[i].fin_arg  = psp_read32(a + 12);
+        g_cb[i].sig_func = psp_read32(data);
+        g_cb[i].sig_arg  = psp_read32(data + 4);
+        g_cb[i].fin_func = psp_read32(data + 8);
+        g_cb[i].fin_arg  = psp_read32(data + 12);
         g_cb[i].used = 1;
-        psp_ret((uint32_t)i);
-        return;
+        return (uint32_t)i;
     }
-    psp_ret(SCE_KERNEL_ERROR_OUT_OF_MEMORY);
+    return SCE_KERNEL_ERROR_OUT_OF_MEMORY;
 }
-static void hle_UnsetCallback(void) {
-    const uint32_t id = psp_arg(0);
-    if (id >= 16) { psp_ret(SCE_KERNEL_ERROR_INVALID_ID); return; }
+uint32_t psp_ge_unset_callback(uint32_t id) {
+    if (id >= 16) return SCE_KERNEL_ERROR_INVALID_ID;
     g_cb[id].used = 0;
-    psp_ret(SCE_KERNEL_ERROR_OK);
+    return SCE_KERNEL_ERROR_OK;
 }
 
 /* eDRAM is the GPU-visible VRAM window: 2 MB at 0x04000000. */
-static void hle_EdramGetAddr(void) { psp_ret(PSP_VRAM_BASE); }
-static void hle_EdramGetSize(void) { psp_ret(PSP_VRAM_SIZE); }
-
-void psp_ge_register(void) {
-    psp_hle_register(0xAB49E76A, "sceGe_user", "sceGeListEnQueue",         hle_ListEnQueue);
-    psp_hle_register(0x1C0D95A6, "sceGe_user", "sceGeListEnQueueHead",     hle_ListEnQueueHead);
-    psp_hle_register(0xE0D68148, "sceGe_user", "sceGeListUpdateStallAddr", hle_ListUpdateStallAddr);
-    psp_hle_register(0x03444EB4, "sceGe_user", "sceGeListSync",            hle_ListSync);
-    psp_hle_register(0xB287BD61, "sceGe_user", "sceGeDrawSync",            hle_DrawSync);
-    psp_hle_register(0xB448EC0D, "sceGe_user", "sceGeBreak",               hle_Break);
-    psp_hle_register(0x4C06E472, "sceGe_user", "sceGeContinue",            hle_Continue);
-    psp_hle_register(0xA4FC06A4, "sceGe_user", "sceGeSetCallback",         hle_SetCallback);
-    psp_hle_register(0x05DB22CE, "sceGe_user", "sceGeUnsetCallback",       hle_UnsetCallback);
-    psp_hle_register(0xE47E40E4, "sceGe_user", "sceGeEdramGetAddr",        hle_EdramGetAddr);
-    psp_hle_register(0x1F6752AD, "sceGe_user", "sceGeEdramGetSize",        hle_EdramGetSize);
-}
+uint32_t psp_ge_edram_get_addr(void) { return PSP_VRAM_BASE; }
+uint32_t psp_ge_edram_get_size(void) { return PSP_VRAM_SIZE; }

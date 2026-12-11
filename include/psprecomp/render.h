@@ -1,6 +1,6 @@
-/* psprecomp -- render backend interface. See docs/RENDERER.md.
+/* psprecomp -- render backend interface. See psprecomp's docs/RENDERER.md.
  *
- * Display-list *interpretation* has one implementation (src/hle/ge.c);
+ * Display-list *interpretation* has one implementation (src/ge.c);
  * *presentation* is pluggable. The split matters because the software
  * rasterizer is the oracle every other backend is checked against, and it has
  * to keep working on a machine with no GPU.

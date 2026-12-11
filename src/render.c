@@ -1,5 +1,5 @@
 /* psprecomp — render backend selection, and the two backends that need no
- * external dependencies. See docs/RENDERER.md.
+ * external dependencies. See psprecomp's docs/RENDERER.md.
  *
  * The software backend is not a fallback. It is the reference: every other
  * backend is correct exactly insofar as it agrees with this one on the same

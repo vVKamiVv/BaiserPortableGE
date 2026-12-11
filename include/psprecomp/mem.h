@@ -11,11 +11,14 @@
  *                                        but only 0x087FFFFF is user memory)
  *
  * Each region is mirrored at three segment bases, which differ only in cache
- * behaviour — irrelevant to us, so we fold them together:
+ * behaviour, irrelevant here, so they are folded together:
  *   0x0.......  kernel, cached
  *   0x4.......  uncached mirror
  *   0x8.......  kernel-only, cached
- * We mask with PSP_ADDR_MASK to collapse all three onto one backing store.
+ * PSP_ADDR_MASK collapses all three onto one backing store.
+ *
+ * A host runtime that keeps its own memory points psp_mem's three pointers at
+ * it instead of calling psp_mem_init.
  */
 #ifndef PSPRECOMP_MEM_H
 #define PSPRECOMP_MEM_H
@@ -49,26 +52,17 @@ typedef struct {
 
 extern psp_memory psp_mem;
 
+/* Allocate the three regions, zeroed; 0 on success. psp_mem_free releases
+ * only what psp_mem_init allocated: a host's own memory stays the host's. */
 int  psp_mem_init(void);
 void psp_mem_free(void);
-
-/* Map the loaded module's image.
- *
- * A relocatable PRX links at address 0, and the recompiled C has those
- * addresses baked in as literals — `lui $v1, 0x9` becomes `0x00090000`. So the
- * module's own code and data live *outside* the console's RAM window
- * (0x08000000+) and need their own mapping at wherever the module was linked.
- * A statically linked module already sits inside RAM and needs none of this.
- *
- * Call once, before loading segments. Returns 0 on success. */
-int psp_mem_map_module(uint32_t base, uint32_t size);
 
 /* Resolve a guest address to a host pointer, or NULL if unmapped.
  * `size` is the access width; a read straddling the end of a region is
  * rejected rather than silently truncated. */
 void *psp_mem_ptr(uint32_t addr, uint32_t size);
 
-/* The PSP is little-endian and so is every host we target, so these are plain
+/* The PSP is little-endian and so is every supported host, so these are plain
  * loads once the address is resolved. Unmapped accesses return 0 / are dropped
  * and bump psp_mem_bad_access — a recompiled game that starts faulting here is
  * telling you the analysis missed something, so it is counted, not ignored. */
@@ -77,22 +71,14 @@ extern uint64_t psp_mem_bad_access;
 /* CPU traffic to VRAM since the last reset: accesses, and the 64 KB pages
  * touched (bit n = VRAM offset n * 64 KB). Host code that reads or writes VRAM
  * on the GE's or the display's behalf wraps it in psp_mem_vram_quiet(+1/-1),
- * so what is left is the game's own code and host code acting for it.
- * `rfn`/`wfn` is the first access's function (psp_trace_last; 0 without
- * PSPRECOMP_TRACE). */
+ * so what is left is the game's own code and host code acting for it. */
 typedef struct {
     uint64_t reads, writes;
     uint32_t rpages, wpages;
-    uint32_t rfn, wfn;
 } psp_vram_traffic;
 extern psp_vram_traffic psp_mem_vram;
 /* Per host thread: the window thread scans out while the game thread runs. */
 void psp_mem_vram_quiet(int delta);
-
-void psp_mem_watch_write(uint32_t addr);
-/* Print each distinct function that reads `addr` (up to 16), once. */
-void psp_mem_watch_read(uint32_t addr);
-int psp_mem_watch_hits(void);
 
 uint8_t  psp_read8 (uint32_t addr);
 uint16_t psp_read16(uint32_t addr);
