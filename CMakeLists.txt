@@ -5,7 +5,7 @@
 # BaiserPortableRenderer, which looks for psprecomp's headers and target under
 # BPR_PSPRECOMP_DIR, builds against this folder unchanged.
 cmake_minimum_required(VERSION 3.16)
-project(BaiserPortableGE VERSION 0.1.0 LANGUAGES C)
+project(BaiserPortableGE VERSION 0.1.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
