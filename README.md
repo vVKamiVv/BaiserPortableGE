@@ -54,10 +54,10 @@ this library unchanged. A GPU backend must hear about every CPU access to VRAM b
 `psp_read*` and `psp_write*` report it, and host code that touches VRAM through its own pointer
 calls `psp_render_vram_access()` first.
 
-[docs/psrecomp-autotoolkits.md](docs/psrecomp-autotoolkits.md) walks through all of it for
-[PSRecomp-AutoToolkits](https://github.com/Vorlain/PSRecomp-AutoToolkits)' PSP runtime. It covers
-replacing the runtime's own GE (`PspGeGpu`) with this library and its GDI window with
-BaiserPortableRenderer's.
+[PSRecomp-AutoToolkits](https://github.com/Vorlain/PSRecomp-AutoToolkits)' PSP runtime uses this
+library, and BaiserPortableRenderer as an option.
+[docs/psrecomp-autotoolkits.md](docs/psrecomp-autotoolkits.md) shows how its code does each of these
+steps, as an example for other runtimes.
 
 ## Building
 
@@ -89,8 +89,9 @@ with the library. A host that compiles the sources without this CMake file adds 
   callback), the display, vblanks, input.
 
 Both pass with MSVC and with MinGW GCC on Windows. No Linux or macOS build has been tested.
-BaiserPortableRenderer's tests pass against this library, and its demo under `BPR_CHECK=1` on
-Direct3D 12 matches the software rasterizer exactly on every frame.
+BaiserPortableRenderer's tests pass against this library. Its demo under `BPR_CHECK=1` on Direct3D 12
+matches the software rasterizer exactly on every frame on an NVIDIA GPU. On AMD's integrated Radeon,
+30 of its 120 frames differ in 1 to 4 bytes each, by at most 4 of 255.
 
 ## Credits
 
